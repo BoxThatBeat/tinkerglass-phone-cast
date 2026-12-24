@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Goggles live view (test)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 13px/1.4 ui-monospace, Menlo, monospace; }
+  video { width: 100%; height: 100%; object-fit: contain; display: block; }
+  #stats { position: fixed; left: 0; top: 0; margin: 0; padding: 6px 10px; background: rgba(0, 0, 0, .6); white-space: pre-wrap; max-width: 100%; box-sizing: border-box; }
+  #stats.bad { color: #ff8a80; }
+  #play { position: fixed; inset: 0; margin: auto; width: 9em; height: 3em; font: inherit; font-size: 18px; display: none; }
+</style>
+</head>
+<body>
+<video id="v" muted playsinline autoplay></video>
+<pre id="stats">connecting…</pre>
+<button id="play">Tap to play</button>
+<script type="module">
+import { Muxer } from "./mux.js";
+
+const video = document.getElementById("v");
+const statsEl = document.getElementById("stats");
+const playBtn = document.getElementById("play");
+const LAG_MAX = 3, LAG_TARGET = 0.5, KEEP = 10; // seconds
+
+let error = "";
+function fail(why) { error = why; statsEl.className = "bad"; render(); }
+addEventListener("error", (e) => fail(`script error: ${e.message}`));
+addEventListener("unhandledrejection", (e) => fail(`error: ${e.reason?.message ?? e.reason}`));
+
+const managed = "ManagedMediaSource" in self;
+const MS = self.ManagedMediaSource ?? self.MediaSource;
+const api = managed ? "ManagedMediaSource" : MS ? "MediaSource" : "none";
+
+const stat = { frames: 0, bytes: 0, fps: 0, mbit: 0, jumps: 0, state: "connecting", info: null, appendErrors: 0 };
+function render() {
+  const q = video.getVideoPlaybackQuality?.();
+  const b = video.buffered;
+  const ahead = b.length ? b.end(b.length - 1) - video.currentTime : 0;
+  statsEl.textContent = [
+    error || stat.state,
+    `player: ${api}` + (stat.info ? `, ${stat.info.codec} ${stat.info.width}x${stat.info.height}` : ""),
+    `received: ${stat.fps.toFixed(1)} fps, ${stat.mbit.toFixed(1)} Mbit/s`,
+    `behind live: ${ahead.toFixed(2)} s (plus one frame held), jumps to live: ${stat.jumps}`,
+    q ? `decoded: ${q.totalVideoFrames}, dropped: ${q.droppedVideoFrames}` : "",
+    `shown: ${video.videoWidth}x${video.videoHeight}, paused: ${video.paused}`,
+  ].filter(Boolean).join("\n");
+}
+setInterval(() => {
+  stat.fps = stat.frames; stat.mbit = stat.bytes * 8 / 1e6; stat.frames = 0; stat.bytes = 0;
+  render();
+}, 1000);
+
+if (!MS) fail("this browser has no Media Source API (MediaSource / ManagedMediaSource)");
+else start();
+
+async function start() {
+  const ms = new MS();
+  if (managed) video.disableRemotePlayback = true; // Safari refuses a ManagedMediaSource otherwise
+  video.src = URL.createObjectURL(ms);
+  await new Promise((ok) => ms.addEventListener("sourceopen", ok, { once: true }));
+
+  let sb = null;
+  const queue = [];
+  const pump = () => {
+    if (!sb || sb.updating || error) return;
+    const b = video.buffered;
+    if (b.length && b.start(0) < video.currentTime - KEEP) { sb.remove(0, video.currentTime - KEEP / 2); return; }
+    if (!queue.length) return;
+    let size = 0;
+    for (const p of queue) size += p.length;
+    const all = new Uint8Array(size);
+    let o = 0;
+    for (const p of queue) { all.set(p, o); o += p.length; }
+    queue.length = 0;
+    try { sb.appendBuffer(all); } catch (e) { stat.appendErrors++; fail(`appendBuffer: ${e.name} ${e.message}`); }
+  };
+
+  video.addEventListener("error", () => fail(`video error ${video.error?.code}: ${video.error?.message ?? ""}`));
+  video.addEventListener("timeupdate", () => {
+    const b = video.buffered;
+    if (!b.length) return;
+    const end = b.end(b.length - 1);
+    if (end - video.currentTime > LAG_MAX || video.currentTime < b.start(0)) { video.currentTime = end - LAG_TARGET; stat.jumps++; }
+  });
+  playBtn.onclick = () => { video.play(); playBtn.style.display = "none"; };
+
+  const mux = new Muxer();
+  const onFrame = (ts, au) => {
+    stat.frames++; stat.bytes += au.length;
+    const { init, media } = mux.push(au, ts);
+    if (init) {
+      stat.info = mux.info;
+      const type = `video/mp4; codecs="${mux.info.codec}"`;
+      if (!MS.isTypeSupported(type)) { fail(`this browser says it cannot play ${type}`); return; }
+      sb = ms.addSourceBuffer(type);
+      sb.addEventListener("updateend", pump);
+      sb.addEventListener("error", () => fail("the browser rejected the video data (SourceBuffer error)"));
+      queue.push(init);
+      stat.state = "live";
+      video.play().catch(() => { playBtn.style.display = "block"; });
+    }
+    if (media) queue.push(media);
+    pump();
+  };
+
+  // records: u32 length | u32 ms | u8 key | access unit
+  const res = await fetch("/stream");
+  if (!res.ok || !res.body) { fail(`/stream: HTTP ${res.status}`); return; }
+  stat.state = "waiting for a key frame";
+  const reader = res.body.getReader();
+  let buf = new Uint8Array(0);
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) { fail("the stream ended"); return; }
+    if (buf.length) { const j = new Uint8Array(buf.length + value.length); j.set(buf); j.set(value, buf.length); buf = j; } else buf = value;
+    let o = 0;
+    while (buf.length - o >= 4) {
+      const dv = new DataView(buf.buffer, buf.byteOffset + o);
+      const len = dv.getUint32(0);
+      if (buf.length - o < 4 + len) break;
+      onFrame(dv.getUint32(4), buf.subarray(o + 9, o + 4 + len));
+      o += 4 + len;
+    }
+    buf = buf.slice(o);
+  }
+}
+</script>
+</body>
+</html>
